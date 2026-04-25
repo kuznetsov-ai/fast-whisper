@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.venv/
+venv/
+
+# OS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# Local data
+/tmp/
+/output/
+/cache/
+
+# Secrets — never commit
+credentials.json
+idev.json
+*.token.json
+.env
+secrets/
+.transcribe/
+
+# Logs
+*.log
+
+# Test outputs
+transcripts/
+test-output/
+
+# launchd local override
+launchd/*.local.plist
