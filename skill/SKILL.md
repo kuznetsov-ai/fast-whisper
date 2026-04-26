@@ -218,7 +218,7 @@ service.permissions().create(
 ).execute()
 download_url = f'https://drive.google.com/uc?export=download&id={file_id}'
 
-FF_KEY = os.environ["FIREFLIES_API_KEY"]
+FF_KEY = os.environ['FIREFLIES_API_KEY']
 mutation = '''mutation($input: AudioUploadInput) { uploadAudio(input: $input) { success title message } }'''
 variables = {'input': {'url': download_url, 'title': FILE_NAME}}
 resp = requests.post(

@@ -27,13 +27,21 @@ which mlx_whisper    # должно показать ~/.local/bin/mlx_whisper
 mlx_whisper --model mlx-community/whisper-large-v3-turbo --help >/dev/null
 ```
 
-## Шаг 3: Google API клиент
+## Шаг 3: Persistent Python venv для зависимостей
+
+Bridge запускает скрипты через отдельный venv (а не system Python) — Telethon session format несовместим с старыми версиями, и `uv run --with` имеет ~30s startup на каждый вызов.
 
 ```bash
-pip3 install --user --break-system-packages google-api-python-client google-auth google-auth-oauthlib
-# или через uv:
-# uv tool install --with google-api-python-client --with google-auth google-api-python-client
+mkdir -p ~/.transcribe
+uv venv ~/.transcribe/venv --python 3.13
+~/.transcribe/venv/bin/python -m ensurepip
+~/.transcribe/venv/bin/python -m pip install -q telethon google-api-python-client google-auth google-auth-oauthlib
+
+# Verify
+~/.transcribe/venv/bin/python -c "import telethon, googleapiclient; print('OK', telethon.__version__)"
 ```
+
+Bridge референсит этот path хардкодом (`~/.transcribe/venv/bin/python`) — менять только в `scripts/server.py`.
 
 ## Шаг 4: Drive OAuth credentials
 
@@ -86,7 +94,7 @@ curl -s http://127.0.0.1:9999/healthz
 
 ## Шаг 8: Конфиг через env vars (опционально)
 
-Чтобы не хардкодить folder ID, можно установить через launchd plist (`EnvironmentVariables`):
+Чтобы не хардкодить folder ID и Telegram creds, установи env vars в launchd plist (`EnvironmentVariables`):
 
 ```xml
 <key>EnvironmentVariables</key>
@@ -95,8 +103,16 @@ curl -s http://127.0.0.1:9999/healthz
     <string>$HOME/.transcribe/idev.json</string>
     <key>GDRIVE_DEFAULT_FOLDER_ID</key>
     <string>YOUR_DRIVE_FOLDER_ID</string>
+    <key>TG_API_ID</key>
+    <string>YOUR_TG_API_ID</string>
+    <key>TG_API_HASH</key>
+    <string>YOUR_TG_API_HASH</string>
+    <key>TG_SESSION_PATH</key>
+    <string>$HOME/.transcribe/telegram_session</string>
 </dict>
 ```
+
+`TG_API_ID` / `TG_API_HASH` получи на https://my.telegram.org/apps. `TG_SESSION_PATH` — путь к Telethon session (без `.session` в конце); создать первый раз через любой Telethon login flow (потребуется phone + SMS code один раз).
 
 ## Шаг 9: Тест
 

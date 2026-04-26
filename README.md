@@ -96,11 +96,13 @@ fast-whisper/
 ├── ARCHITECTURE.md                 # детально про каждую стадию + промпты
 ├── INSTALL.md                      # как развернуть на новом маке
 ├── BENCHMARKS.md                   # реальные замеры (Павленко, sample, конкуренция)
-├── scripts/                        # симлинки на актуальные скрипты
+├── scripts/                        # копии актуальных скриптов
 │   ├── orchestrator.py             # E2E pipeline, stdout = Drive URL
 │   ├── process.py                  # combined diarize+analyze (один claude -p)
-│   ├── server.py                   # HTTP bridge :9999
-│   ├── diarize.py                  # standalone diarize (legacy, на случай раздельной отладки)
+│   ├── server.py                   # HTTP bridge :9999 (3 источника + /recent)
+│   ├── tg_download.py              # скачивание audio из любого Telegram чата
+│   ├── drive_download.py           # скачивание из Google Drive по file_id/URL
+│   ├── diarize.py                  # standalone diarize (legacy)
 │   └── analyze.py                  # standalone analyze (legacy)
 ├── launchd/
 │   └── com.kuznetsov.transcribe-server.plist  # симлинк на ~/Library/LaunchAgents/
@@ -110,27 +112,61 @@ fast-whisper/
 
 ## Использование
 
-### Из Claude Code (разработчик)
+### Через REST bridge — три источника аудио
 
-```bash
-# Прямой запуск orchestrator
-python3 ~/.claude/skills/transcribe/scripts/orchestrator.py \
-    "/path/to/audio.m4a" \
-    "Иванов" \
-    "YOUR_DRIVE_FOLDER_ID"
-# stdout: Drive URL
-```
+Bridge принимает один из трёх descriptor'ов в `POST /transcribe`:
 
-### Через REST bridge (любой клиент)
-
+**1) Локальный файл:**
 ```bash
 curl -X POST http://127.0.0.1:9999/transcribe \
   -H 'Content-Type: application/json' \
-  -d '{"audio_path": "/path/to/audio.m4a",
-       "candidate_name": "Иванов",
-       "folder_id": "YOUR_DRIVE_FOLDER_ID"}'
-# {"url": "https://docs.google.com/document/d/.../edit", "elapsed_seconds": 145, ...}
+  -d '{"audio_path": "/path/to/audio.m4a", "candidate_name": "Иванов"}'
 ```
+
+**2) Telegram чат — bridge сам скачает (нужен Telethon session + `TG_API_ID`/`TG_API_HASH`):**
+```bash
+curl -X POST http://127.0.0.1:9999/transcribe \
+  -H 'Content-Type: application/json' \
+  -d '{"tg": {"chat": "Sales Department"}, "candidate_name": "Иванов"}'
+# или конкретное сообщение: {"tg": {"chat": "...", "message_id": 12345}}
+# или все audio за последние 24h: {"tg": {"chat": "...", "all_recent": true}}
+```
+
+**3) Google Drive ссылка/ID:**
+```bash
+curl -X POST http://127.0.0.1:9999/transcribe \
+  -H 'Content-Type: application/json' \
+  -d '{"drive": {"file_id_or_url": "https://drive.google.com/file/d/ABC/view"}, "candidate_name": "Иванов"}'
+```
+
+Ответ во всех случаях:
+```json
+{"url": "https://docs.google.com/document/d/.../edit", "elapsed_seconds": 145, "candidate": "Иванов"}
+```
+
+### Recent log — recovery после сбоев
+
+Bridge ведёт `~/.transcribe/recent.jsonl` — каждый успешный transcribe появляется там. Если клиент потерял URL (sendMessage fail / restart / network glitch) — можно дёрнуть:
+
+```bash
+curl 'http://127.0.0.1:9999/recent?limit=5'
+# {"recent": [{"ts": "...", "url": "...", "candidate": "...", "audio_basename": "..."}, ...]}
+```
+
+Решает реальный кейс: Alice вызвала bridge → pipeline отработал → sendMessage в Telegram упал с network error → Alice не помнит URL после restart. Теперь на любой «где транскрипт?» она сначала дёрнет `/recent` и кинет последний.
+
+### Из Claude Code (разработчик)
+
+```bash
+# Прямой запуск orchestrator (без bridge)
+python3 ~/.claude/skills/transcribe/scripts/orchestrator.py \
+    "/path/to/audio.m4a" "Иванов" "<DRIVE_FOLDER_ID>"
+# stdout: Drive URL
+```
+
+### Только скачать (без транскрипции)
+
+`POST /download` принимает те же `tg`/`drive` дескрипторы, что `/transcribe` — но просто кладёт файл в `~/.openclaw/media/inbound/` и возвращает path. Полезно, например, когда хочешь сначала склеить два TG-голосовых через ffmpeg, потом transcribe одним файлом.
 
 ### Через Алису (рекомендуемый workflow)
 
@@ -167,6 +203,8 @@ curl -X POST http://127.0.0.1:9999/transcribe \
 3. **Hallucination на длинных тишинах.** Whisper иногда выдаёт повторение "да, да, да..." на хвосте если тишина >30 сек. Лечится флагами `--no-speech-threshold 0.6 --condition-on-previous-text False` (уже включены в orchestrator).
 4. **3+ говорящих ломает LLM diarize.** Промпт заточен на 2 спикера (interviewer/candidate). Для дискуссии с 3+ — нужен pyannote или Fireflies.
 5. **Только русский** в текущей версии. Промпты в process.py на русском, поменять — отредактировать `process.py` и перезапустить (без перезапуска server.py — он subprocess'ит каждый раз).
+6. **Haiku-4 не справляется с tool-use по TOOLS.md.** Если интегрируешь с openclaw-based ботом — поставь Sonnet (`agents.defaults.model.primary` в openclaw.json). Haiku видит Groq STT в context и довольствуется кратким пересказом, не вызывая bridge. Sonnet корректно читает инструкции и делает Bash → curl bridge.
+7. **Persistent venv в `~/.transcribe/venv`.** Telethon нельзя поставить в system Python (несовместим формат session с новой версией) и нельзя вызывать через `uv run --with` каждый раз (~30 sec startup). Решение — отдельный venv на 3.13 + pip install telethon + google-api-python-client. Bridge запускает скрипты через `~/.transcribe/venv/bin/python`.
 
 ## Метрики на реальных данных
 
@@ -187,6 +225,8 @@ curl -X POST http://127.0.0.1:9999/transcribe \
 - [ ] Web UI для bulk обработки папки
 - [ ] Auto-trigger на upload в watched Drive folder (вместо команды)
 - [ ] Передавать `parent_folder_id` динамически — обнаруживать папку кандидата автоматически
+- [ ] Auto-склейка нескольких TG-голосовых в одно (если юзер шлёт несколько частей одного интервью)
+- [ ] Idempotency keys на bridge — не запускать повторный transcribe того же файла
 
 ## История
 

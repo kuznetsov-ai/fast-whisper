@@ -175,7 +175,20 @@ Google Drive автоматически конвертирует text/plain → 
 | Method | Path | Body | Response |
 |--------|------|------|----------|
 | GET | `/healthz` | — | `{"ok": true}` |
-| POST | `/transcribe` | `{audio_path, candidate_name?, folder_id?}` | `{url, elapsed_seconds, candidate}` |
+| GET | `/recent?limit=N` | — | `{"recent": [...], "count": N}` |
+| POST | `/download` | `{tg|drive: {...}}` | `{"path": "..."}` (без transcribe) |
+| POST | `/transcribe` | `{audio_path|tg|drive: {...}, candidate_name?, folder_id?}` | `{url, elapsed_seconds, candidate}` |
+
+`POST /transcribe` принимает один из трёх descriptor'ов источника:
+- `{"audio_path": "..."}` — файл уже на диске
+- `{"tg": {"chat": "...", "message_id": N?, "limit": N?, "all_recent": bool?}}` — bridge скачает через Telethon
+- `{"drive": {"file_id_or_url": "..."}}` — bridge скачает через Drive API
+
+Bridge оркестрирует: качает (если надо) → `orchestrator.py` → пишет recent.jsonl → возвращает Drive URL.
+
+**Persistent venv (`~/.transcribe/venv`):** Telethon и google-api-python-client не могут жить в system Python 3.9 (TG session format несовместим с новой версией) и нельзя `uv run --with` каждый запрос (~30s startup overhead). Решение — bootstrap отдельного venv на 3.13 при установке. Bridge запускает sub-скрипты через `~/.transcribe/venv/bin/python`.
+
+**Recovery после сбоев — `recent.jsonl`:** каждый успешный transcribe append'ится в `~/.transcribe/recent.jsonl`. Если клиент потерял URL (sendMessage fail / restart) — `GET /recent` возвращает последние N записей. Реальный кейс: Alice вызывает bridge → pipeline OK → Telegram sendMessage упал → Alice не помнит после перезапуска. На «где транскрипт?» она дёргает `/recent` и кидает свежий URL.
 
 **Запуск:**
 

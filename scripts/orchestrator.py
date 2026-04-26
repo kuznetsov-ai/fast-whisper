@@ -144,4 +144,19 @@ print(f"  Drive upload: {t_upload:.1f}s", file=sys.stderr)
 print(f"  doc title:    {doc_title}", file=sys.stderr)
 print(f"\nДок: {uploaded['webViewLink']}", file=sys.stderr)
 
+# Append to recent.jsonl so Alice can recover after sendMessage failures
+RECENT_LOG = Path(os.path.expanduser("~/.transcribe/recent.jsonl"))
+RECENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+entry = {
+    "ts": datetime.datetime.now().isoformat(),
+    "url": uploaded["webViewLink"],
+    "doc_title": doc_title,
+    "candidate": candidate_name,
+    "audio_path": str(audio_path),
+    "audio_basename": audio_path.name,
+    "elapsed_seconds": round(t_total, 1),
+}
+with RECENT_LOG.open("a") as f:
+    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
 print(uploaded['webViewLink'])

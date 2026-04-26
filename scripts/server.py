@@ -5,33 +5,91 @@ this via host.docker.internal:9999.
 
 Endpoints:
     POST /transcribe
-        Body: {"audio_path": "<host abs path>",
-               "candidate_name": "Кандидат" (optional),
-               "folder_id": "<gdrive folder>" (optional)}
-        Returns: {"url": "<gdrive url>", "elapsed": <seconds>}
+        Source — one of (provide ONLY one):
+          (a) {"audio_path": "<host abs path>"}
+          (b) {"tg": {"chat": "<name|@username|id>", "message_id": <N (optional)>}}
+          (c) {"drive": {"file_id_or_url": "<id or full Drive URL>"}}
+        Optional: candidate_name, folder_id (Drive folder for output Doc)
+        Returns: {"url": "<gdrive doc url>", "elapsed_seconds": N, "candidate": "..."}
         Errors: {"error": "<reason>"} with HTTP 4xx/5xx
+
+    POST /download
+        Source — one of (a) /tg/, (b) /drive/ as above. Just downloads to
+        ~/.openclaw/media/inbound/, returns {"path": "...", "name": "...", ...}.
+        Useful when you want to download then transcribe in two steps, or
+        download multiple TG messages.
 
     GET /healthz
         Returns: {"ok": true}
 
 Default folder_id = YOUR_DRIVE_FOLDER_ID (iDev Записи собесов).
-
-Run:
-    python3 ~/.claude/skills/transcribe/scripts/server.py
-or via launchd (see ~/.claude/skills/transcribe/scripts/com.kuznetsov.transcribe-server.plist).
 """
-import subprocess, json, time, sys
+import subprocess, json, time, sys, os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-ORCHESTRATOR = str(Path(__file__).parent / "orchestrator.py")
+SCRIPTS_DIR = Path(__file__).parent
+ORCHESTRATOR = str(SCRIPTS_DIR / "orchestrator.py")
+TG_DOWNLOAD = str(SCRIPTS_DIR / "tg_download.py")
+DRIVE_DOWNLOAD = str(SCRIPTS_DIR / "drive_download.py")
 DEFAULT_FOLDER_ID = "YOUR_DRIVE_FOLDER_ID"
 TIMEOUT = 1800  # 30 min cap per request
 
+
+def resolve_audio_path(data):
+    """Returns (path, error). One of (path, None) or (None, error_dict)."""
+    if data.get("audio_path"):
+        p = Path(data["audio_path"]).expanduser()
+        if not p.exists():
+            return None, {"error": f"audio not found: {p}"}
+        return str(p), None
+
+    if data.get("tg"):
+        tg = data["tg"]
+        chat = tg.get("chat")
+        if not chat:
+            return None, {"error": "tg.chat required"}
+        # Use uv to ensure consistent Telethon version (system Python 3.9 has incompatible session format)
+        cmd = [os.path.expanduser("~/.transcribe/venv/bin/python"), TG_DOWNLOAD, str(chat)]
+        if tg.get("message_id"):
+            cmd += ["--message-id", str(tg["message_id"])]
+        else:
+            cmd += ["--limit", "1"]
+        sys.stderr.write(f"  → {' '.join(cmd)}\n"); sys.stderr.flush()
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        try:
+            out = json.loads(proc.stdout.strip().split("\n")[-1])
+        except Exception:
+            return None, {"error": "tg_download returned non-JSON", "stdout": proc.stdout[-500:], "stderr": proc.stderr[-500:]}
+        if "error" in out:
+            return None, {"error": f"tg_download: {out['error']}"}
+        files = out.get("files", [])
+        if not files:
+            return None, {"error": "no audio/video files found in TG chat"}
+        return files[0]["path"], None
+
+    if data.get("drive"):
+        drv = data["drive"]
+        ref = drv.get("file_id_or_url") or drv.get("file_id")
+        if not ref:
+            return None, {"error": "drive.file_id_or_url required"}
+        cmd = [os.path.expanduser("~/.transcribe/venv/bin/python"), DRIVE_DOWNLOAD, ref]
+        sys.stderr.write(f"  → {' '.join(cmd)}\n"); sys.stderr.flush()
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        try:
+            out = json.loads(proc.stdout.strip().split("\n")[-1])
+        except Exception:
+            return None, {"error": "drive_download returned non-JSON", "stdout": proc.stdout[-500:], "stderr": proc.stderr[-500:]}
+        if "error" in out:
+            return None, {"error": f"drive_download: {out['error']}"}
+        return out["path"], None
+
+    return None, {"error": "provide one of: audio_path | tg | drive"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt%args}\n")
-        sys.stderr.flush()
+        sys.stderr.write(f"[{time.strftime('%H:%M:%S')}] {fmt%args}\n"); sys.stderr.flush()
 
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -41,43 +99,69 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode("utf-8")
+        return json.loads(body)
+
     def do_GET(self):
         if self.path == "/healthz":
             self._send(200, {"ok": True})
             return
+        if self.path.startswith("/recent"):
+            limit = 5
+            if "limit=" in self.path:
+                try:
+                    limit = int(self.path.split("limit=")[1].split("&")[0])
+                except Exception:
+                    pass
+            recent_log = Path(os.path.expanduser("~/.transcribe/recent.jsonl"))
+            entries = []
+            if recent_log.exists():
+                lines = recent_log.read_text().splitlines()
+                for line in lines[-50:]:
+                    if line.strip():
+                        try:
+                            entries.append(json.loads(line))
+                        except Exception:
+                            pass
+            entries = entries[-limit:][::-1]  # newest first
+            self._send(200, {"recent": entries, "count": len(entries)})
+            return
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/transcribe":
-            self._send(404, {"error": "not found"})
-            return
-
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length).decode("utf-8")
-            data = json.loads(body)
+            data = self._read_json()
         except Exception as e:
             self._send(400, {"error": f"bad request body: {e}"})
             return
 
-        audio_path = data.get("audio_path")
-        if not audio_path:
-            self._send(400, {"error": "audio_path required"})
+        if self.path == "/download":
+            path, err = resolve_audio_path(data)
+            if err:
+                self._send(400, err)
+                return
+            self._send(200, {"path": path})
+            return
+
+        if self.path != "/transcribe":
+            self._send(404, {"error": "not found"})
+            return
+
+        path, err = resolve_audio_path(data)
+        if err:
+            self._send(400, err)
             return
 
         candidate = data.get("candidate_name", "Кандидат")
         folder_id = data.get("folder_id", DEFAULT_FOLDER_ID)
 
-        if not Path(audio_path).expanduser().exists():
-            self._send(400, {"error": f"audio not found: {audio_path}"})
-            return
-
         t0 = time.time()
-        sys.stderr.write(f"  → orchestrator.py {audio_path!r} {candidate!r} {folder_id!r}\n")
-        sys.stderr.flush()
+        sys.stderr.write(f"  → orchestrator.py {path!r} {candidate!r} {folder_id!r}\n"); sys.stderr.flush()
         try:
             proc = subprocess.run(
-                ["python3", ORCHESTRATOR, audio_path, candidate, folder_id],
+                ["python3", ORCHESTRATOR, path, candidate, folder_id],
                 capture_output=True, text=True, timeout=TIMEOUT,
             )
         except subprocess.TimeoutExpired:
@@ -95,18 +179,16 @@ class Handler(BaseHTTPRequestHandler):
 
         url_lines = [l.strip() for l in proc.stdout.split("\n") if l.strip()]
         if not url_lines or not url_lines[-1].startswith("http"):
-            self._send(500, {
-                "error": "no URL in orchestrator output",
-                "stdout_tail": proc.stdout[-1000:],
-            })
+            self._send(500, {"error": "no URL in orchestrator output", "stdout_tail": proc.stdout[-1000:]})
             return
 
-        url = url_lines[-1]
         self._send(200, {
-            "url": url,
+            "url": url_lines[-1],
             "elapsed_seconds": round(elapsed, 1),
             "candidate": candidate,
+            "audio_path": path,
         })
+
 
 if __name__ == "__main__":
     addr = ("127.0.0.1", 9999)
